@@ -24,6 +24,7 @@ from evdev import InputEvent, ecodes as e  # noqa: E402
 from layout_fixer.config import Config  # noqa: E402
 import layout_fixer.daemon as daemon_module  # noqa: E402
 from layout_fixer.daemon import Daemon  # noqa: E402
+from layout_fixer.decisions_log import DecisionLog  # noqa: E402
 from layout_fixer.layout_state import get_actuator  # noqa: E402
 from layout_fixer.reader import KeyboardReader  # noqa: E402
 
@@ -1644,6 +1645,100 @@ class TestSeparatorNotInTargetLayout(PipelineTestCase):
                 self.feed_char(daemon, sep, "us")
                 self.feed_char(daemon, " ", "us")
                 self.assertEqual(recorder.texts(), [(expect, "ru")])
+
+
+class TestMixedLayoutWords(PipelineTestCase):
+    """Смена раскладки посреди слова: «g» в us + «аспорт» в ru = «gаспорт» на экране.
+
+    Раньше буфер при смене раскладки сбрасывался, и mixed-слова до детектора
+    не доходили вообще: в decisions.log 0 из 51962 решений со смешанным
+    алфавитом. Теперь набранное переносится в новую раскладку «по клавишам»
+    (конверсия 1:1, поэтому число Backspace не меняется), а на разделителе
+    слово заменяется на чистое — детектор один видит «паспорт» в словаре ru
+    и сказал бы «оставляю», хотя на экране mixed-текст.
+    """
+
+    def _switch_with_actuator(self, daemon: Daemon) -> None:
+        code = daemon.state.actuator.code
+        daemon._handle_event(None, press(code, 1))
+        daemon._handle_event(None, press(code, 0))
+
+    def test_mixed_word_is_carried_over_and_fixed(self) -> None:
+        daemon, recorder = self.make_daemon(mode="fix")
+        self.feed_char(daemon, "g", "us")
+        self._switch_with_actuator(daemon)  # us -> ru
+        self.assertEqual(daemon.buffer.text, "п", "«g» по клавишам = «п» в ru")
+        self.assertTrue(daemon._word_mixed)
+        self.feed_text(daemon, "аспорт", "ru")
+        self.assertEqual(daemon.buffer.text, "паспорт")
+        self.feed_char(daemon, " ", "ru")
+
+        # На экране «gаспорт » — 8 символов: стираем слово + пробел, печатаем чистое.
+        self.assertEqual(recorder.backspaces(), [8])
+        self.assertEqual(recorder.texts(), [("паспорт ", "ru")])
+        self.assertEqual(daemon.state.current, "ru", "остаёмся в той раскладке, где допечатывали")
+
+        entries = DecisionLog.read(self.log_path)
+        self.assertEqual([entry.kind for entry in entries], ["FIX"])
+        self.assertEqual(entries[0].word, "паспорт")
+        self.assertEqual(entries[0].converted, "паспорт")
+        self.assertEqual(entries[0].reason, "смена раскладки посреди слова")
+
+    def test_alt_tap_mid_word_carries_over(self) -> None:
+        daemon, recorder = self.make_daemon(mode="fix", trigger="alt_tap")
+        self.feed_char(daemon, "g", "us")
+        daemon._handle_event(None, press(e.KEY_LEFTALT, 1))
+        daemon._handle_event(None, press(e.KEY_LEFTALT, 0))
+        self.assertEqual(daemon.state.current, "ru")
+        self.assertEqual(daemon.buffer.text, "п", "тап Alt посреди слова переносит буфер, не сбрасывает")
+        self.feed_text(daemon, "аспорт", "ru")
+        self.feed_char(daemon, " ", "ru")
+        self.assertEqual(recorder.backspaces(), [8])
+        self.assertEqual(recorder.texts(), [("паспорт ", "ru")])
+
+    def test_mixed_word_ru_to_us_is_fixed_back(self) -> None:
+        """Обратное направление: «п» в ru + «fcgjhn» в us = «пfcgjhn» на экране."""
+        daemon, recorder = self.make_daemon(mode="fix")
+        daemon.state.set_current("ru")
+        self.feed_char(daemon, "п", "ru")
+        self._switch_with_actuator(daemon)  # ru -> us
+        self.assertEqual(daemon.buffer.text, "g")
+        self.feed_text(daemon, "fcgjhn", "us")
+        self.feed_char(daemon, " ", "us")
+
+        self.assertEqual(recorder.backspaces(), [8])
+        self.assertEqual(recorder.texts(), [("паспорт ", "ru")])
+
+    def test_switch_with_empty_buffer_keeps_word_clean(self) -> None:
+        daemon, recorder = self.make_daemon(mode="fix")
+        self._switch_with_actuator(daemon)
+        self.assertEqual(daemon.state.current, "ru")
+        self.assertFalse(daemon.buffer)
+        self.assertFalse(daemon._word_mixed)
+        self.feed_text(daemon, "привет", "ru")
+        self.feed_char(daemon, " ", "ru")
+        self.assertEqual(recorder.calls, [], "обычное слово в своей раскладке не трогаем")
+
+    def test_hand_edited_mixed_word_is_left_alone(self) -> None:
+        daemon, recorder = self.make_daemon(mode="fix")
+        self.feed_text(daemon, "gh", "us")
+        daemon._handle_event(None, press(e.KEY_BACKSPACE, 1))
+        daemon._handle_event(None, press(e.KEY_BACKSPACE, 0))
+        self._switch_with_actuator(daemon)
+        self.assertEqual(daemon.buffer.text, "п")
+        self.assertTrue(daemon.buffer.edited, "признак ручной правки переносится через смену раскладки")
+        self.feed_text(daemon, "аспорт", "ru")
+        self.feed_char(daemon, " ", "ru")
+        self.assertEqual(recorder.calls, [], "слово, исправленное руками, не трогаем")
+
+    def test_mixed_word_without_dictionary_hit_is_left_to_detector(self) -> None:
+        """Если чистого слова нет в словаре текущей раскладки — решение детектора как обычно."""
+        daemon, recorder = self.make_daemon(mode="fix")
+        self.feed_char(daemon, "g", "us")
+        self._switch_with_actuator(daemon)  # буфер станет «п»
+        self.feed_text(daemon, "яяяя", "ru")  # «пяяяя» — не слово ни в одном словаре
+        self.feed_char(daemon, " ", "ru")
+        self.assertEqual(recorder.backspaces(), [], "нет словарного подтверждения — не стираем")
 
 
 class TestInjectorCoverage(unittest.TestCase):

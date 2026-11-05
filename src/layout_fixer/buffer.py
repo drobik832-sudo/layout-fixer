@@ -161,6 +161,16 @@ class WordBuffer:
         self._chars = list(text)
         self._edited = False
 
+    def replace_chars(self, chars: str, pending: str = "", edited: bool = False) -> None:
+        """Заменить посимвольно содержимое буфера, сохранив признак ручного редактирования.
+
+        Используется при смене раскладки посреди слова: буфер конвертируется
+        «по клавишам» из старой раскладки в новую, а edited переносится как был.
+        """
+        self._chars = list(chars)
+        self._pending = list(pending)
+        self._edited = edited
+
     def reset(self) -> None:
         self._chars.clear()
         self._pending.clear()

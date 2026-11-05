@@ -144,6 +144,7 @@ class Daemon:
         self._last_char_at = 0.0
         self._word_started_at = 0.0
         self._pending_fix: tuple[Decision, str] | None = None
+        self._word_mixed = False  # слово набиралось с сменой раскладки посреди
         self._buffer_changed_at = time.monotonic()
         self._focus = ActiveWindow()
         self._stats = {
@@ -295,7 +296,7 @@ class Daemon:
                 self.state.refresh()
                 if self.state.current != before:
                     log.info("периодическая синхронизация: %s -> %s", before, self.state.current)
-                    self._reset_word()
+                    self._on_layout_switch(before)
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -466,7 +467,7 @@ class Daemon:
         log.info(
             "раскладка изменена вне демона: %s -> %s", previous, self.state.current
         )
-        self._reset_word()
+        self._on_layout_switch(previous)
 
     # --- обработка клавиш -------------------------------------------------
     def _handle_event(self, _device, event) -> None:
@@ -503,15 +504,22 @@ class Daemon:
         if code not in MODIFIER_KEYS and self.mods.alt:
             self._alt_used = True
 
+        previous = self.state.current
         if self.state.handle_event(code, value):
             log.info("раскладка переключена вручную (%s): %s", self.state.actuator.name, self.state.current)
-            self._reset_word()
+            self._on_layout_switch(previous)
             return
 
         name = e.KEY[code]
         if name in CARET_BREAKING or self.mods.command:
-            self._reset_word()
-            return
+            # Одиночный левый Alt — возможно, это тап-переключение раскладки:
+            # слово НЕ сбрасываем сразу, решаем по факту на отпускании (в
+            # _track_alt_tap). Иначе Alt-тап посреди слова терял набранное
+            # до того, как _on_layout_switch успевал его перенести. В
+            # комбинации (Alt+клавиша) слово сбросится на нажатии той клавиши.
+            if not (code == e.KEY_LEFTALT and not self.mods.other_modifiers(exclude=e.KEY_LEFTALT)):
+                self._reset_word()
+                return
         if self._paused:
             return
 
@@ -596,12 +604,13 @@ class Daemon:
         if self._paused:
             return
         try:
+            previous = self.state.current
             self.state.toggle()
         except Exception:
             log.exception("не удалось переключить раскладку по тапу Alt")
             return
         log.info("тап Alt -> раскладка %s", self.state.current)
-        self._reset_word()
+        self._on_layout_switch(previous)
 
     def _caret_stale(self) -> bool:
         """Клик случился уже после последней буквы слова — курсор мог уехать.
@@ -624,14 +633,6 @@ class Daemon:
         # посреди фразы. Проверка «только после последней буквы» это
         # пропускала — жалоба была ровно на такое.
         return self._caret_click_at > self._word_started_at
-
-    def _reset_word(self) -> None:
-        """Сбросить буфер слова и забыть, что курсор мог уехать."""
-        self.buffer.reset()
-        self._caret_maybe_moved = False
-        self._pending_fix = None
-        self._last_char_at = 0.0
-        self._word_started_at = 0.0
 
     def _on_pointer_click(self, device_name: str, moved: bool = True) -> None:
         """Клик мышью. Опасен только если указатель перед этим двигался.
@@ -658,6 +659,74 @@ class Daemon:
         self.buffer.reset()
         self._caret_maybe_moved = False
         self._pending_fix = None
+        self._word_mixed = False
+
+    def _on_layout_switch(self, previous: str) -> None:
+        """Смена раскладки: если слово уже набирается — перенести его, а не сбросить.
+
+        Раньше буфер просто очищался, и mixed-слова (первая буква в одной
+        раскладке, остальное после ручного переключения — «g» в us + «аспорт»
+        в ru = «gаспорт» на экране) до детектора не доходили вообще: в
+        decisions.log 0 из 51962 решений со смешанным алфавитом.
+        """
+        if self.buffer or self.buffer.pending:
+            self._carry_word_over(previous)
+        else:
+            self._reset_word()
+
+    def _carry_word_over(self, previous: str) -> None:
+        """Конвертировать набранное слово из старой раскладки в новую «по клавишам».
+
+        Конверсия посимвольная 1-в-1, поэтому длина слова (и число Backspace
+        для стирания) не меняется. Если хоть один символ не конвертируется —
+        безопаснее сбросить буфер, чем гадать.
+        """
+        target = self.state.current
+        text = self.buffer.text
+        pending = self.buffer.pending
+        edited = self.buffer.edited
+        converted = self.tables.convert(text + pending, previous, target)
+        if converted is None or len(converted) != len(text) + len(pending):
+            log.info(
+                "слово %r нельзя перенести при смене раскладки %s -> %s — сбрасываю",
+                text + pending,
+                previous,
+                target,
+            )
+            self._reset_word()
+            return
+        self.buffer.replace_chars(
+            converted[: len(text)], converted[len(text) :], edited=edited
+        )
+        self._word_mixed = True
+        self._pending_fix = None
+        log.info(
+            "смена раскладки посреди слова: %r (%s) перенесено как %r (%s)",
+            text + pending,
+            previous,
+            converted,
+            target,
+        )
+
+    def _mixed_decision(self, finished, decision: Decision) -> Decision:
+        """Решение для слова со сменой раскладки посреди него.
+
+        После переноса буфер — чистое слово в текущей раскладке («паспорт"),
+        но на экране mixed-текст («gаспорт»), поэтому «слово есть в словаре
+        текущей раскладки» здесь НЕ значит «всё верно»: надо заменить на чистое
+        слово. Если чистого слова в словаре нет — оставляем решение детектора.
+        """
+        if not self.spell.known(finished.layout, finished.text.lower()):
+            return decision
+        return Decision(
+            word=finished.text,
+            layout=finished.layout,
+            fix=True,
+            confidence=0.95,
+            reason="смена раскладки посреди слова",
+            converted=finished.text,
+            target_layout=finished.layout,
+        )
 
     def _arm_revert_watch(self, decision: Decision, injected: str) -> None:
         """Запомнить только что введённое исправление.
@@ -712,6 +781,8 @@ class Daemon:
                 separator = pending[0]
 
         finished = self.buffer.finish(separator, self.state.current)
+        mixed = self._word_mixed
+        self._word_mixed = False
         if finished is None:
             return
         self._stats["слов"] += 1
@@ -719,6 +790,8 @@ class Daemon:
             log.debug("слово %s правили вручную — не трогаю", finished)
             return
         decision = self.detector.decide(finished.text, finished.layout)
+        if mixed and not decision.fix:
+            decision = self._mixed_decision(finished, decision)
         if not decision.fix:
             log.debug("оставляю %s", decision)
             self._record("SKIP", decision, reason=decision.reason)
