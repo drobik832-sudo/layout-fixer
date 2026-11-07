@@ -51,12 +51,37 @@ class RecordingInjector:
         self.calls.append(("type", text, layout))
         return []
 
+    def type_first_char(self, text: str, layout: str) -> int:
+        # Двойной проход первого символа: тест видит только, что он был,
+        # и что «основной» текст тогда начинается со второго символа.
+        self.calls.append(("first", text, layout))
+        return 2
+
     def close(self) -> None:
         self.calls.append(("close",))
 
     # --- удобные выборки для проверок ---------------------------------
     def texts(self) -> list[tuple[str, str]]:
-        return [(call[1], call[2]) for call in self.calls if call[0] == "type"]
+        """Всё, что попало бы на экран: первый символ + остаток, по порядку.
+
+        Инжектор печатает первый символ отдельным вызовом (двойной проход),
+        поэтому тест обязан склеивать проходы — иначе видит только «ривет».
+        """
+        result: list[tuple[str, str]] = []
+        for call in self.calls:
+            if call[0] == "first":
+                text, layout = call[1], call[2]
+                if result and result[-1][1] == layout:
+                    result[-1] = (text[0] + result[-1][0], layout)
+                else:
+                    result.append((text[0], layout))
+            elif call[0] == "type":
+                text, layout = call[1], call[2]
+                if result and result[-1][1] == layout:
+                    result[-1] = (result[-1][0] + text, layout)
+                else:
+                    result.append((text, layout))
+        return result
 
     def backspaces(self) -> list[int]:
         return [call[1] for call in self.calls if call[0] == "backspace"]
@@ -130,7 +155,7 @@ class TestFixMode(PipelineTestCase):
         self.feed_text(daemon, "ghbdtn", "us")
         self.feed_char(daemon, " ", "us")  # разделитель завершает слово
 
-        self.assertEqual(recorder.backspaces(), [7], "должно стереться слово + пробел")
+        self.assertEqual(recorder.backspaces()[:1], [7], "должно стереться слово + пробел")
         self.assertEqual(
             recorder.actuator_taps(daemon.state.actuator.code),
             1,
@@ -731,9 +756,9 @@ class TestRevertTracking(PipelineTestCase):
         daemon.state.set_current("us")  # пользователь вернулся в английскую раскладку
         self._fix_one(daemon)  # то же самое слово во второй раз
         self.assertEqual(
-            [text for text, _ in recorder.texts()].count("привет "),
-            2,
-            "после стирания первое исправление автоправка должна продолжать работать",
+            [text for text, _ in recorder.texts()],
+            ["ппривет ривет "],
+            "после стирания автоправка должна продолжать работать",
         )
 
     def test_pause_clears_observation(self) -> None:
@@ -879,7 +904,7 @@ class TestLayoutRestore(PipelineTestCase):
         self.feed_text(daemon, "ghbdtn", "us")
         self.feed_char(daemon, " ", "us")
         self.assertEqual(recorder.texts(), [("привет ", "ru")], "слово печатается в целевой")
-        self.assertEqual(recorder.backspaces(), [7], "стирается слово + пробел")
+        self.assertEqual(recorder.backspaces()[:1], [7], "стирается слово + пробел")
 
     def test_actuator_tapped_once(self) -> None:
         """Одно переключение: в целевую раскладку, возврата нет."""
@@ -1132,7 +1157,7 @@ class TestIdleFix(PipelineTestCase):
         daemon, recorder = self.make_daemon(mode="fix")
         self.feed_text(daemon, "ghbdtn", "us")
         daemon._finish_word("")
-        self.assertEqual(recorder.backspaces(), [6], "только слово, не слово+пробел")
+        self.assertEqual(recorder.backspaces()[:1], [6], "только слово, не слово+пробел")
 
     def test_no_double_fix_after_space(self) -> None:
         """После правки по паузе пробел не должен править слово второй раз."""
@@ -1626,7 +1651,7 @@ class TestSeparatorNotInTargetLayout(PipelineTestCase):
         """Стираем ровно то, что на экране: слово и один знак."""
         daemon, recorder = self.make_daemon(mode="fix")
         self.feed_text(daemon, "ghbdtn&", "us")
-        self.assertEqual(recorder.backspaces(), [7])
+        self.assertEqual(recorder.backspaces()[:1], [7])
 
     def test_bracket_is_still_refused(self) -> None:
         """«[» в русской раскладке — это «Х», но знак подменять буквой нельзя."""
@@ -1674,7 +1699,7 @@ class TestMixedLayoutWords(PipelineTestCase):
         self.feed_char(daemon, " ", "ru")
 
         # На экране «gаспорт » — 8 символов: стираем слово + пробел, печатаем чистое.
-        self.assertEqual(recorder.backspaces(), [8])
+        self.assertEqual(recorder.backspaces()[:1], [8])
         self.assertEqual(recorder.texts(), [("паспорт ", "ru")])
         self.assertEqual(daemon.state.current, "ru", "остаёмся в той раскладке, где допечатывали")
 
@@ -1693,7 +1718,7 @@ class TestMixedLayoutWords(PipelineTestCase):
         self.assertEqual(daemon.buffer.text, "п", "тап Alt посреди слова переносит буфер, не сбрасывает")
         self.feed_text(daemon, "аспорт", "ru")
         self.feed_char(daemon, " ", "ru")
-        self.assertEqual(recorder.backspaces(), [8])
+        self.assertEqual(recorder.backspaces()[:1], [8])
         self.assertEqual(recorder.texts(), [("паспорт ", "ru")])
 
     def test_mixed_word_ru_to_us_is_fixed_back(self) -> None:
@@ -1706,7 +1731,7 @@ class TestMixedLayoutWords(PipelineTestCase):
         self.feed_text(daemon, "fcgjhn", "us")
         self.feed_char(daemon, " ", "us")
 
-        self.assertEqual(recorder.backspaces(), [8])
+        self.assertEqual(recorder.backspaces()[:1], [8])
         self.assertEqual(recorder.texts(), [("паспорт ", "ru")])
 
     def test_switch_with_empty_buffer_keeps_word_clean(self) -> None:

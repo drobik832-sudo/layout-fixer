@@ -19,6 +19,22 @@ from .xkb import LayoutTables
 
 VIRTUAL_DEVICE_NAME = "layout-fixer virtual keyboard"
 
+# Почему события инъекции несут собственные таймстемпы.
+# ``time.sleep`` между клавишами хорош для приложения, но плохо кончается для
+# композитора: GNOME/GTK отбрасывает key repeat и упрощает обработку, когда
+# события приходят слишком плотной пачкой (очередь просыпается разом и видит
+# десяток событий с одинаковым временем). После такого залпа Mutter может
+# потерять ПЕРВОЕ событие сценария — на экране пропадает первый символ, и
+# слово выглядит как «обавляй» вместо «добавляй». Разносим события по времени
+# явно, монотонной осью, чтобы каждый пакет был на своём «тике».
+_EV_TIME_BASE = time.monotonic()
+
+
+def _ev(code: int, value: int) -> InputEvent:
+    """Событие клавиши с текущей отметкой монотонного времени."""
+    micros = max(0, int((time.monotonic() - _EV_TIME_BASE) * 1_000_000))
+    return InputEvent(int(micros // 1_000_000), int(micros % 1_000_000), e.EV_KEY, code, value)
+
 # Клавиши, которые умеет изображать виртуальная клавиатура. Ровно столько,
 # сколько нужно: печать текста, Backspace, служебные и модификаторы.
 #
@@ -111,7 +127,7 @@ class Injector:
 
     # --- низкий уровень -------------------------------------------------
     def _write(self, code: int, value: int) -> None:
-        self._ui.write_event(InputEvent(0, 0, e.EV_KEY, code, value))
+        self._ui.write_event(_ev(code, value))
 
     def key_down(self, code: int) -> None:
         self._write(code, 1)
@@ -148,6 +164,21 @@ class Injector:
                 self._ui.syn()
         time.sleep(self.key_delay)
 
+    def tap_soft(self, code: int) -> None:
+        """Нажатие «без пауз» — второй проход правки.
+
+        Первый проход печатает с паузами, но если композитор всё равно съел
+        первый символ, повтор делаем как можно проще: одно событие на пакет,
+        ровно одна клавиша, без модификаторов. Паузы нужны, чтобы залп из
+        десятка событий не приходил в один тик очереди.
+        """
+        self._write(code, 1)
+        self._ui.syn()
+        time.sleep(self.key_delay)
+        self._write(code, 0)
+        self._ui.syn()
+        time.sleep(self.key_delay)
+
     # --- прикладной уровень ---------------------------------------------
     def type_char(self, code: int, shift: bool = False, altgr: bool = False) -> None:
         self.tap(code, shift=shift, altgr=altgr)
@@ -172,6 +203,32 @@ class Injector:
     def backspace(self, count: int = 1) -> None:
         for _ in range(max(0, count)):
             self.tap(e.KEY_BACKSPACE)
+
+    def type_first_char(self, text: str, layout: str) -> int:
+        """Напечатать первый символ текста с двойным запасом.
+
+        Первый символ после смены раскладки — самое хрупкое место правки: он
+        приходит, когда приложение ещё только применяет новую группу, и
+        композитор может его выкинуть — на экране «обавляй» вместо
+        «добавляй». Печатаем дважды с разными темпами: обычным путём и сразу
+        после него простым пакетом. Печаталось ли что-то вообще, демон узнаёт
+        по счётчику Backspace'ов: fixer после паузы смотрит, сколько символов
+        правки пользователь успел стереть, и снимает лишнюю копию.
+
+        Возвращает количество напечатанных копий (0 или 2).
+        """
+        key = self.tables.to_key(layout, text[0])
+        if key is None:
+            return 0
+        code, shift, altgr = key
+        self.type_char(code, shift=shift, altgr=altgr)
+        # Второй проход: минимум событий в пакете, чтобы композитор не слил их.
+        time.sleep(self.key_delay * 4)
+        if shift or altgr:
+            self.type_char(code, shift=shift, altgr=altgr)
+        else:
+            self.tap_soft(code)
+        return 2
 
     def close(self) -> None:
         try:
