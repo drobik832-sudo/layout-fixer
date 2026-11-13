@@ -51,37 +51,13 @@ class RecordingInjector:
         self.calls.append(("type", text, layout))
         return []
 
-    def type_first_char(self, text: str, layout: str) -> int:
-        # Двойной проход первого символа: тест видит только, что он был,
-        # и что «основной» текст тогда начинается со второго символа.
-        self.calls.append(("first", text, layout))
-        return 2
-
     def close(self) -> None:
         self.calls.append(("close",))
 
     # --- удобные выборки для проверок ---------------------------------
     def texts(self) -> list[tuple[str, str]]:
-        """Всё, что попало бы на экран: первый символ + остаток, по порядку.
-
-        Инжектор печатает первый символ отдельным вызовом (двойной проход),
-        поэтому тест обязан склеивать проходы — иначе видит только «ривет».
-        """
-        result: list[tuple[str, str]] = []
-        for call in self.calls:
-            if call[0] == "first":
-                text, layout = call[1], call[2]
-                if result and result[-1][1] == layout:
-                    result[-1] = (text[0] + result[-1][0], layout)
-                else:
-                    result.append((text[0], layout))
-            elif call[0] == "type":
-                text, layout = call[1], call[2]
-                if result and result[-1][1] == layout:
-                    result[-1] = (result[-1][0] + text, layout)
-                else:
-                    result.append((text, layout))
-        return result
+        """Всё, что попало бы на экран: текст и раскладка, по порядку."""
+        return [(call[1], call[2]) for call in self.calls if call[0] == "type"]
 
     def backspaces(self) -> list[int]:
         return [call[1] for call in self.calls if call[0] == "backspace"]
@@ -757,7 +733,7 @@ class TestRevertTracking(PipelineTestCase):
         self._fix_one(daemon)  # то же самое слово во второй раз
         self.assertEqual(
             [text for text, _ in recorder.texts()],
-            ["ппривет ривет "],
+            ["привет ", "привет "],
             "после стирания автоправка должна продолжать работать",
         )
 

@@ -81,37 +81,24 @@ class Fixer:
         return None
 
     def _type_replacement(
-        self, converted: str, separator: str, target: str, switched: bool
+        self, converted: str, separator: str, target: str
     ) -> None:
-        """Напечатать исправленное слово, не потеряв первый символ.
+        """Напечатать исправленное слово и разделитель в целевой раскладке.
 
-        Первая буква после смены раскладки — самое хрупкое место всей правки:
-        группа в X уже новая, а приложение ещё применяет её к вводу, и
-        композитор может выбросить первый пакет событий. На экране это
-        выглядит как «обавляй» вместо «добавляй» — первая буква просто
-        исчезает (жалоба 07.11, decisions.log 11:42:17).
-
-        Поэтому после смены раскладки первый символ печатается дважды, а лишняя
-        копия снимается Backspace'ом: копии встают подряд, так что удаление
-        последней возвращает строку в нужный вид — и «добавляй», и «ддобавляй»
-        превращаются в «добавляй».
+        Первый символ печатается ОДИН раз. Раньше он печатался дважды «на
+        запас», а лишняя копия снималась Backspace'ом В КОНЦЕ — но тот
+        Backspace удалял последний символ строки (разделитель), а не копию, и
+        на экране оставалось «ддобавляй» вместо «добавляй» (жалоба 13.11:
+        «зачем-то добавляет буквы в начале»). От потери первого символа после
+        смены раскладки защищают монотонные таймстемпы событий
+        (``injector._ev``) и пауза ``settle`` перед печатью (см. ``apply``).
         """
         text = converted + separator
         if not text:
             return
-        emit_first_twice = switched and len(text) > 1 and converted
-        if emit_first_twice:
-            copies = self.injector.type_first_char(text, target)
-            rest = text[1:]
-        else:
-            copies = 0
-            rest = text
-        skipped = self.injector.type_text(rest, target)
+        skipped = self.injector.type_text(text, target)
         if skipped:
             log.warning("не удалось напечатать символы: %s", skipped)
-        if copies == 2:
-            self.injector.backspace(1)
-            log.debug("первый символ напечатан дважды, лишняя копия снята")
 
     def _modifier_problem(self) -> str | None:
         """Почему сейчас нельзя печатать: инъекция идёт в «чистую» клавиатуру.
@@ -219,7 +206,7 @@ class Fixer:
         # Стираем: слово + разделитель (разделитель уже ушёл в приложение).
         # Backspace от раскладки не зависит, поэтому порядок безопасен.
         self.injector.backspace(len(decision.word) + len(separator))
-        self._type_replacement(decision.converted, separator, target, switched)
+        self._type_replacement(decision.converted, separator, target)
         if switched and self.config.restore_layout:
             self.state.ensure(original)
             if self.config.settle:

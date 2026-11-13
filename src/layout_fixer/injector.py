@@ -164,21 +164,6 @@ class Injector:
                 self._ui.syn()
         time.sleep(self.key_delay)
 
-    def tap_soft(self, code: int) -> None:
-        """Нажатие «без пауз» — второй проход правки.
-
-        Первый проход печатает с паузами, но если композитор всё равно съел
-        первый символ, повтор делаем как можно проще: одно событие на пакет,
-        ровно одна клавиша, без модификаторов. Паузы нужны, чтобы залп из
-        десятка событий не приходил в один тик очереди.
-        """
-        self._write(code, 1)
-        self._ui.syn()
-        time.sleep(self.key_delay)
-        self._write(code, 0)
-        self._ui.syn()
-        time.sleep(self.key_delay)
-
     # --- прикладной уровень ---------------------------------------------
     def type_char(self, code: int, shift: bool = False, altgr: bool = False) -> None:
         self.tap(code, shift=shift, altgr=altgr)
@@ -203,32 +188,6 @@ class Injector:
     def backspace(self, count: int = 1) -> None:
         for _ in range(max(0, count)):
             self.tap(e.KEY_BACKSPACE)
-
-    def type_first_char(self, text: str, layout: str) -> int:
-        """Напечатать первый символ текста с двойным запасом.
-
-        Первый символ после смены раскладки — самое хрупкое место правки: он
-        приходит, когда приложение ещё только применяет новую группу, и
-        композитор может его выкинуть — на экране «обавляй» вместо
-        «добавляй». Печатаем дважды с разными темпами: обычным путём и сразу
-        после него простым пакетом. Печаталось ли что-то вообще, демон узнаёт
-        по счётчику Backspace'ов: fixer после паузы смотрит, сколько символов
-        правки пользователь успел стереть, и снимает лишнюю копию.
-
-        Возвращает количество напечатанных копий (0 или 2).
-        """
-        key = self.tables.to_key(layout, text[0])
-        if key is None:
-            return 0
-        code, shift, altgr = key
-        self.type_char(code, shift=shift, altgr=altgr)
-        # Второй проход: минимум событий в пакете, чтобы композитор не слил их.
-        time.sleep(self.key_delay * 4)
-        if shift or altgr:
-            self.type_char(code, shift=shift, altgr=altgr)
-        else:
-            self.tap_soft(code)
-        return 2
 
     def close(self) -> None:
         try:
