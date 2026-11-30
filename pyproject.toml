@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "layout-fixer"
-version = "0.1.0"
+version = "1.2"
 description = "Автоисправление раскладки клавиатуры для GNOME/Wayland (аналог xneur / Punto Switcher)"
 readme = "README.md"
 license = { file = "LICENSE" }
